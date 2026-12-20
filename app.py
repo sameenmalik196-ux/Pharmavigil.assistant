@@ -98,7 +98,9 @@ BASE = (
 EXTRACTION_PROMPT = BASE + (
     " Extract only explicitly stated values into the requested fields. "
     "Use null for missing or ambiguous details; keep doses and strengths separate. "
-    "Retain only explicitly fictional patient/reporter codes and contact placeholders. "
+    "Retain only explicitly supplied fictional patient/reporter codes and contact details. "
+    "Never use a field label, generic description such as fictional pharmacist, or a "
+    "template placeholder as a value or identifier; return null instead. "
     "Do not derive exact dates from relative dates. Do not infer causality or seriousness."
 )
 FOLLOWUP_PROMPT = BASE + (
@@ -120,6 +122,11 @@ NARRATIVE_PROMPT = BASE + (
     " Draft a concise chronological professional notification narrative from the reviewed "
     "form alone. Identify the suspected medicine and reported event, medicine timing, "
     "relevant history, actions already taken and known outcome; state unknowns as appropriate. "
+    "Preserve each documented date and its association with the exact event or measurement. "
+    "Keep investigation dates (for example INR test dates) separate from symptom onset, "
+    "clinic visits, drug start/stop dates and recovery dates. Never attach a dated test result "
+    "to a different date, infer an unstated date, or silently resolve conflicting dates. "
+    "If an investigation date is missing or unclear, explicitly state that it is unknown. "
     "Do not convert scores or suggested assessments into clinical certainty. "
     "Return the narrative as the requested JSON property."
 )
@@ -188,14 +195,42 @@ def provided(value):
         "-", "?", "no information", "not performed",
     }
 
+def _placeholder_key(value):
+    return " ".join(str(value or "").casefold().strip(" \t\n.:[]<>").split())
+
+
+def field_value(key, value):
+    """Remove copied labels and generic identifiers, preserving actual documented values."""
+    normalized = _placeholder_key(value)
+    placeholders = {_placeholder_key(FIELDS.get(key, ""))}
+    if key in MINIMUM:
+        placeholders.add(_placeholder_key(MINIMUM[key]))
+    if key == "patient_id":
+        placeholders.update({"patient", "fictional patient", "patient id", "patient code",
+                             "patient initials", "fictional patient code", "fictional patient id"})
+    elif key == "reporter_id":
+        placeholders.update({"reporter", "fictional reporter", "reporter id", "reporter identifier",
+                             "fictional reporter id", "pharmacist", "fictional pharmacist",
+                             "doctor", "fictional doctor", "nurse", "fictional nurse"})
+    elif key == "contact":
+        placeholders.update({"contact details", "contact information", "fictional contact",
+                             "fictional contact information", "contact placeholder"})
+    placeholders.update({"placeholder", "example only", "enter here", "to be provided"})
+    return "" if normalized in placeholders else (value or "")
+
+
+def field_provided(key, value):
+    return provided(field_value(key, value))
+
+
 def checklist(data):
-    return {key: provided(data.get(key)) for key in MINIMUM}
+    return {key: field_provided(key, data.get(key)) for key in MINIMUM}
 
 def quality_score(data):
     score = 15 * sum(checklist(data).values()) + 4 * sum(
-        provided(data.get(key)) for key in EXTRA
+        field_provided(key, data.get(key)) for key in EXTRA
     )
-    missing = [key for key in [*MINIMUM, *EXTRA] if not provided(data.get(key))]
+    missing = [key for key in [*MINIMUM, *EXTRA] if not field_provided(key, data.get(key))]
     return score, missing
 
 def naranjo_score(answers):
@@ -205,6 +240,10 @@ def naranjo_score(answers):
         score += yes if answer == "Yes" else no if answer == "No" else 0
     category = "Definite" if score >= 9 else "Probable" if score >= 5 else "Possible" if score >= 1 else "Doubtful"
     return score, category
+
+def naranjo_has_answers(answers):
+    # Keep a genuine zero score distinct from a completely unanswered questionnaire.
+    return any(answers.get(key) in ("Yes", "No") for key, *_ in QUESTIONS)
 
 def seriousness_status(answers):
     if any(answers.get(key) == "Yes" for key in SERIOUS):
@@ -225,9 +264,9 @@ def clear_assessment():
 
 def new_draft(values, case):
     for key in FIELDS:
-        st.session_state["field_" + key] = values.get(key) or ""
-    st.session_state.target_drug = values.get("suspect_drug") or ""
-    st.session_state.target_event = values.get("reaction") or ""
+        st.session_state["field_" + key] = field_value(key, values.get(key))
+    st.session_state.target_drug = field_value("suspect_drug", values.get("suspect_drug"))
+    st.session_state.target_event = field_value("reaction", values.get("reaction"))
     clear_assessment()
     st.session_state.followups = {}
     st.session_state.narrative = ""
@@ -244,7 +283,7 @@ def report_text(data, drug, event, s_answers, n_answers, narrative):
            "Not a clinical decision or official submission.", ""]
     for section, fields in SECTIONS.items():
         out += [section.upper()]
-        out += [f"{label}: {data.get(key) or 'Unknown'}" for key, label in fields.items()]
+        out += [f"{label}: {field_value(key, data.get(key)) or 'Unknown'}" for key, label in fields.items()]
         out += [""]
     out += ["QUALITY / COMPLETENESS", f"{score}/100 (documentation only)",
             "Missing: " + (", ".join(FIELDS[k] for k in missing) or "None in scored checklist"),
@@ -253,7 +292,10 @@ def report_text(data, drug, event, s_answers, n_answers, narrative):
     out += ["", "NARANJO (SUPPLEMENTARY; NOT DRAP/WHO CLASSIFICATION)",
             f"Pair: {drug or 'Unspecified'} / {event or 'Unspecified'}"]
     if provided(drug) and provided(event):
-        out += [f"Score: {nscore}; scale category: {category} (not proof of causality)"]
+        if naranjo_has_answers(n_answers):
+            out += [f"Score: {nscore}; scale category: {category} (not proof of causality)"]
+        else:
+            out += ["Assessment pending - insufficient information; all answers are Unknown."]
     else:
         out += ["Score not reported: one medicine/event pair is required."]
     out += [f"{key.upper()}. {question}: {n_answers.get(key, 'Unknown')}" for key, question, *_ in QUESTIONS]
@@ -368,7 +410,7 @@ def main():
                 cols = st.columns(2)
                 for i, (key, label) in enumerate(fields.items()):
                     cols[i % 2].text_input(label, key="field_" + key, max_chars=800)
-        data = {key: st.session_state["field_" + key].strip() for key in FIELDS}
+        data = {key: field_value(key, st.session_state["field_" + key].strip()) for key in FIELDS}
         data_hash = digest(data)
         show_dashboard(data)
 
@@ -385,7 +427,7 @@ def main():
             st.warning("One or more minimum elements are missing. Obtain them where possible; optional details must not delay appropriate reporting.")
         if missing_scored:
             st.write("**Prioritized improvements:** " + ", ".join(FIELDS[key] for key in missing_scored))
-        missing_all = [k for k in FIELDS if not provided(data.get(k))]
+        missing_all = [k for k in FIELDS if not field_provided(k, data.get(k))]
         if missing_all and st.button("Suggest follow-up questions"):
             priority = [k for k in [*MINIMUM, *EXTRA] if k in missing_all]
             priority += [k for k in missing_all if k not in priority]
@@ -456,9 +498,12 @@ def main():
                 st.caption(f"AI suggested {item['answer']}: {item['rationale']}")
         nscore, category = naranjo_score(n_answers)
         if provided(drug) and provided(event):
-            st.metric("Naranjo scale score", nscore)
-            st.write(f"Scale classification: **{category}**")
-            st.caption(f"{sum(a == 'Unknown' for a in n_answers.values())}/10 unanswered or unknown; category is provisional, not proof of causation or a DRAP/WHO determination.")
+            if naranjo_has_answers(n_answers):
+                st.metric("Naranjo scale score", nscore)
+                st.write(f"Scale classification: **{category}**")
+                st.caption(f"{sum(a == 'Unknown' for a in n_answers.values())}/10 unanswered or unknown; category is provisional, not proof of causation or a DRAP/WHO determination.")
+            else:
+                st.info("Assessment pending — insufficient information. All ten answers are Unknown.")
         else:
             st.info("Specify one medicine/event pair to display the Naranjo category.")
         st.markdown(f"[Naranjo scoring reference]({NARANJO_URL})")
@@ -477,6 +522,7 @@ def main():
                     st.session_state.narrative_source = data_hash
         if st.session_state.narrative_source and st.session_state.narrative_source != data_hash:
             st.warning("The form changed after narrative generation. Regenerate or update the narrative before review.")
+        st.caption("Verify the narrative against the reviewed form, especially investigation dates and the reaction timeline.")
         narrative = st.text_area("Editable case narrative", key="narrative", height=180, max_chars=10000)
         text = report_text(data, drug, event, s_answers, n_answers, narrative)
         review_hash = digest(text)
@@ -516,3 +562,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
